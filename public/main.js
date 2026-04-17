@@ -1,6 +1,7 @@
 import { PDFHighlightViewer } from '@epam/pdf-highlighter-kit';
 import '../node_modules/@epam/pdf-highlighter-kit/dist/pdf-highlight-viewer.css';
 import * as pdfjsLib from 'pdfjs-dist';
+import * as fontkit from 'fontkit';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = './pdf.worker.min.js';
 
@@ -9,6 +10,7 @@ let pdfDoc = null;
 let currentQuery = '';
 let highlights = [];
 let currentMatchIndex = -1;
+let fontCache = {};
 
 const pageInfo = document.getElementById('page-info');
 const searchDisplay = document.getElementById('search-display');
@@ -18,6 +20,7 @@ const metadataContent = document.getElementById('metadata-content');
 
 const hlColorInput = document.getElementById('hl-color');
 const hlOpacityInput = document.getElementById('hl-opacity');
+const hlModeInput = document.getElementById('hl-mode');
 
 const DB_NAME = 'pdfjsEditorDB';
 const STORE_NAME = 'files';
@@ -62,10 +65,10 @@ async function initViewer() {
   const container = document.getElementById('pdf-container');
   viewer = new PDFHighlightViewer();
   await viewer.init(container, {
-    enableTextSelection: false, // Avoid 'document.caretRangeFromPoint' error in Firefox
+    enableTextSelection: false,
     enableVirtualScrolling: true,
-    interactionMode: 'highlight', // Switch to 'highlight' since text selection is disabled
-    bboxOrigin: 'bottom-left' // Standard PDF coordinate system
+    interactionMode: 'highlight',
+    bboxOrigin: 'bottom-left'
   });
 
   viewer.addEventListener('pageChanged', (e) => {
@@ -80,13 +83,13 @@ async function initViewer() {
 
 async function loadPDF(arrayBuffer) {
   if (!viewer) await initViewer();
-  // Clone the buffer to prevent detachment errors when passing to multiple consumers
   const bufferForViewer = arrayBuffer.slice(0);
   const bufferForPdfJs = arrayBuffer.slice(0);
   
   await viewer.loadPDF(bufferForViewer);
   pdfDoc = await pdfjsLib.getDocument({ data: bufferForPdfJs }).promise;
   pageInfo.textContent = `Page 1 / ${pdfDoc.numPages}`;
+  fontCache = {};
 }
 
 document.getElementById('file-input').addEventListener('change', async (e) => {
@@ -125,20 +128,174 @@ const performSearch = async () => {
   const query = currentQuery.toLowerCase();
   const hlColor = hlColorInput.value;
   const hlOpacity = hlOpacityInput.value / 100;
+  const isPrecise = hlModeInput.checked;
 
   for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
     const page = await pdfDoc.getPage(pageNum);
-    const content = await page.getTextContent();
-    
-    content.items.forEach((item, itemIdx) => {
-      const matchStart = item.str.toLowerCase().indexOf(query);
-      if (matchStart !== -1) {
-        const x1 = item.transform[4];
-        const y1 = item.transform[5];
-        const x2 = x1 + item.width;
-        const y2 = y1 + item.height;
+    const [content, opList] = await Promise.all([
+      page.getTextContent(),
+      page.getOperatorList()
+    ]);
 
-        const id = `match-${pageNum}-${itemIdx}`;
+    let currentFillRGB = [0, 0, 0];
+    let currentStrokeRGB = [0, 0, 0];
+    let currentTextRenderingMode = 0;
+    let currentCharSpacing = 0;
+    let currentWordSpacing = 0;
+    let currentTextMatrix = [1, 0, 0, 1, 0, 0];
+    
+    const textMetadataArray = [];
+    const getSafeArgs = (args) => {
+      if (!args) return [];
+      const arr = (args[0] !== undefined && args[0].length !== undefined && typeof args[0] !== 'string') ? args[0] : args;
+      return Array.from(arr).map(v => (isNaN(Number(v)) ? 0 : Number(v)));
+    };
+
+    for (let i = 0; i < opList.fnArray.length; i++) {
+      const fn = opList.fnArray[i];
+      const args = opList.argsArray[i];
+
+      if (fn === pdfjsLib.OPS.setFillRGBColor) {
+        const s = getSafeArgs(args);
+        currentFillRGB = [s[0] || 0, s[1] || 0, s[2] || 0];
+      } else if (fn === pdfjsLib.OPS.setFillGray) {
+        const s = getSafeArgs(args);
+        currentFillRGB = [s[0] || 0, s[0] || 0, s[0] || 0];
+      } else if (fn === pdfjsLib.OPS.setFillCMYKColor) {
+        const s = getSafeArgs(args);
+        const c = s[0] || 0, m = s[1] || 0, y = s[2] || 0, k = s[3] || 0;
+        currentFillRGB = [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)];
+      } else if (fn === pdfjsLib.OPS.setStrokeRGBColor) {
+        const s = getSafeArgs(args);
+        currentStrokeRGB = [s[0] || 0, s[1] || 0, s[2] || 0];
+      } else if (fn === pdfjsLib.OPS.setStrokeGray) {
+        const s = getSafeArgs(args);
+        currentStrokeRGB = [s[0] || 0, s[0] || 0, s[0] || 0];
+      } else if (fn === pdfjsLib.OPS.setStrokeCMYKColor) {
+        const s = getSafeArgs(args);
+        const c = s[0] || 0, m = s[1] || 0, y = s[2] || 0, k = s[3] || 0;
+        currentStrokeRGB = [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)];
+      } else if (fn === pdfjsLib.OPS.setTextRenderingMode) {
+        currentTextRenderingMode = args[0];
+      } else if (fn === pdfjsLib.OPS.setCharSpacing) {
+        currentCharSpacing = args[0];
+      } else if (fn === pdfjsLib.OPS.setWordSpacing) {
+        currentWordSpacing = args[0];
+      } else if (fn === pdfjsLib.OPS.setTextMatrix) {
+        currentTextMatrix = getSafeArgs(args);
+      } else if (fn === pdfjsLib.OPS.showText || fn === pdfjsLib.OPS.showSpacedText) {
+        textMetadataArray.push({
+          fillColor: [...currentFillRGB],
+          strokeColor: [...currentStrokeRGB],
+          renderingMode: currentTextRenderingMode,
+          charSpacing: currentCharSpacing,
+          wordSpacing: currentWordSpacing,
+          textMatrix: [...currentTextMatrix]
+        });
+      }
+    }
+
+    const findFontObj = (name) => {
+      if (page.commonObjs.has(name)) return page.commonObjs.get(name);
+      if (page.objs.has(name)) return page.objs.get(name);
+      const stripped = name.replace(/^g_d\d+_/, '');
+      if (page.commonObjs.has(stripped)) return page.commonObjs.get(stripped);
+      if (page.objs.has(stripped)) return page.objs.get(stripped);
+      return null;
+    };
+
+    content.items.forEach((item, itemIdx) => {
+      const itemText = item.str;
+      const lowerText = itemText.toLowerCase();
+      let matchIdx = lowerText.indexOf(query);
+
+      while (matchIdx !== -1) {
+        const meta = textMetadataArray[itemIdx] || {
+          fillColor: [0, 0, 0],
+          strokeColor: [0, 0, 0],
+          renderingMode: 0,
+          charSpacing: 0,
+          wordSpacing: 0,
+          textMatrix: [1, 0, 0, 1, 0, 0]
+        };
+
+        const fontSize = Math.abs(item.transform[0]) || Math.abs(item.transform[3]) || 1;
+        const cacheKey = `${pageNum}_${item.fontName}`;
+        const fontObj = findFontObj(item.fontName);
+        let font = fontCache[cacheKey];
+        if (!font && fontObj && fontObj.data) {
+          try {
+            const createFont = fontkit.create || (fontkit.default && fontkit.default.create);
+            if (createFont) {
+              font = createFont(new Uint8Array(fontObj.data));
+              fontCache[cacheKey] = font;
+            }
+          } catch (e) {
+            console.warn(`Font parse failed`, e);
+          }
+        }
+
+        let characters = [];
+        let fontStatus = font ? "loaded" : "not_found";
+        let xBase = item.transform[4];
+        let yBase = item.transform[5];
+
+        // Try layout with font, or fallback to estimation
+        if (font && meta.renderingMode !== 3) {
+          try {
+            const run = font.layout(itemText);
+            const unitsPerEm = font.unitsPerEm || 1000;
+            let currentXOffset = 0;
+
+            for (let i = 0; i < run.glyphs.length; i++) {
+              const glyph = run.glyphs[i];
+              const pos = run.positions[i];
+              const textSpaceAdv = (pos.xAdvance || pos.advanceWidth || 0) / unitsPerEm;
+              const adv = textSpaceAdv * fontSize;
+              
+              characters.push({
+                char: itemText[i] || "",
+                advanceWidth: adv,
+                xOffset: xBase + currentXOffset,
+                yOffset: yBase, // Simplification for bottom-left origin
+                bbox: glyph.bbox
+              });
+              currentXOffset += adv;
+            }
+          } catch (e) {
+            console.warn(`Font layout failed`, e);
+            fontStatus = "layout_error";
+          }
+        }
+
+        // Fallback for character positions if font layout failed or was skipped (e.g. mode 3)
+        if (characters.length === 0 && itemText.length > 0) {
+          const avgWidth = item.width / itemText.length;
+          for (let i = 0; i < itemText.length; i++) {
+            characters.push({
+              char: itemText[i],
+              advanceWidth: avgWidth,
+              xOffset: xBase + (i * avgWidth),
+              yOffset: yBase,
+              lineHeight: item.height
+            });
+          }
+        }
+
+        let x1 = xBase;
+        let y1 = yBase;
+        let x2 = xBase + item.width;
+        let y2 = yBase + item.height;
+
+        if (isPrecise && characters.length > 0) {
+          const matchChars = characters.slice(matchIdx, matchIdx + query.length);
+          const firstChar = matchChars[0];
+          const lastChar = matchChars[matchChars.length - 1];
+          x1 = firstChar.xOffset;
+          x2 = lastChar.xOffset + lastChar.advanceWidth;
+        }
+
+        const id = `match-${pageNum}-${itemIdx}-${matchIdx}`;
         const hl = {
           id,
           bboxes: [{ page: pageNum, x1, y1, x2, y2 }],
@@ -146,17 +303,28 @@ const performSearch = async () => {
             backgroundColor: hlColor,
             opacity: hlOpacity,
           },
-          metadata: { ...item, pageNum }
+          metadata: {
+            ...item,
+            ...meta,
+            pageNum,
+            fontStatus,
+            fontSize,
+            fillLuminance: (0.2126 * meta.fillColor[0] + 0.7152 * meta.fillColor[1] + 0.0722 * meta.fillColor[2]).toFixed(4),
+            strokeLuminance: (0.2126 * meta.strokeColor[0] + 0.7152 * meta.strokeColor[1] + 0.0722 * meta.strokeColor[2]).toFixed(4),
+            characters: characters.length > 0 ? characters : undefined
+          }
         };
         highlights.push(hl);
 
         const li = document.createElement('li');
-        li.innerHTML = `<span>Page ${pageNum}: <strong>${item.str}</strong></span>`;
+        li.innerHTML = `<span>Page ${pageNum}: <strong>${itemText.substring(0, matchIdx)}<span style="color:#fff; background:#555;">${itemText.substring(matchIdx, matchIdx + query.length)}</span>${itemText.substring(matchIdx + query.length)}</strong></span>`;
         li.addEventListener('click', () => {
           currentMatchIndex = highlights.indexOf(hl);
           updateActiveUI(true);
         });
         resultsList.appendChild(li);
+
+        matchIdx = lowerText.indexOf(query, matchIdx + 1); // Move to next match in SAME string
       }
     });
   }
@@ -182,6 +350,22 @@ function updateActiveUI(scrollToHighlight = false) {
     sidebar.style.display = 'block';
     
     const meta = activeHl.metadata;
+    const renderingModes = ["Fill", "Stroke", "Fill+Stroke", "Invisible", "FillClip", "StrokeClip", "Fill+StrokeClip", "Clip"];
+    const [fr, fg, fb] = meta.fillColor || [0, 0, 0];
+    const fillColorStr = `rgb(${Math.round(fr * 255)}, ${Math.round(fg * 255)}, ${Math.round(fb * 255)})`;
+
+    let charRows = '';
+    if (meta.characters) {
+      charRows = meta.characters.map((c, i) => `
+        <tr style="${meta.str.toLowerCase().indexOf(currentQuery.toLowerCase()) <= i && i < meta.str.toLowerCase().indexOf(currentQuery.toLowerCase()) + currentQuery.length ? 'background: #333;' : ''}">
+          <td>${c.char}</td>
+          <td>${c.advanceWidth.toFixed(2)}</td>
+          <td>${c.xOffset.toFixed(2)}</td>
+          <td>${c.yOffset.toFixed(2)}</td>
+        </tr>
+      `).join('');
+    }
+
     metadataContent.innerHTML = `
       <div class="meta-section">
         <div class="meta-section-title">Text Content</div>
@@ -189,9 +373,31 @@ function updateActiveUI(scrollToHighlight = false) {
         <div class="meta-row"><span class="meta-key">Page</span><span class="meta-val">${meta.pageNum}</span></div>
       </div>
       <div class="meta-section">
-        <div class="meta-section-title">Font & Geometry</div>
+        <div class="meta-section-title">Font & Typography</div>
         <div class="meta-row"><span class="meta-key">Font Name</span><span class="meta-val">${meta.fontName}</span></div>
+        <div class="meta-row"><span class="meta-key">Font Status</span><span class="meta-val" style="color:${meta.fontStatus === 'loaded' ? '#0f0' : '#f44'}">${meta.fontStatus}</span></div>
+        <div class="meta-row"><span class="meta-key">Font Size</span><span class="meta-val">${meta.fontSize.toFixed(2)}pt</span></div>
+      </div>
+      <div class="meta-section">
+        <div class="meta-section-title">Geometry</div>
         <div class="meta-row"><span class="meta-key">Dimensions</span><span class="meta-val">${meta.width.toFixed(2)} x ${meta.height.toFixed(2)}</span></div>
+        <div class="meta-row"><span class="meta-key">Transform</span><span class="meta-val" style="font-size: 10px;">[${meta.transform.map(n => n.toFixed(1)).join(', ')}]</span></div>
+      </div>
+      <div class="meta-section">
+        <div class="meta-section-title">Colors & Rendering</div>
+        <div class="meta-row"><span class="meta-key">Mode</span><span class="meta-val">${meta.renderingMode} (${renderingModes[meta.renderingMode] || '?'})</span></div>
+        <div class="meta-row"><span class="meta-key">Fill Color</span><span class="meta-val color-swatch-wrapper"><span class="color-swatch" style="background-color: ${fillColorStr}"></span>${fillColorStr} (L: ${meta.fillLuminance})</span></div>
+      </div>
+      <div class="meta-section">
+        <div class="meta-section-title">Character Breakdown</div>
+        <div style="overflow-x:auto;">
+          <table style="width:100%; border-collapse:collapse; font-size:9px; color:#ccc; text-align:left;">
+            <thead style="border-bottom:1px solid #444; color:#888;">
+              <tr><th>Ch</th><th>Adv</th><th>X</th><th>Y</th></tr>
+            </thead>
+            <tbody>${charRows}</tbody>
+          </table>
+        </div>
       </div>
     `;
 
@@ -209,7 +415,7 @@ document.getElementById('search-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') performSearch();
 });
 
-[hlColorInput, hlOpacityInput].forEach(input => {
+[hlColorInput, hlOpacityInput, hlModeInput].forEach(input => {
   input.addEventListener('change', performSearch);
 });
 
