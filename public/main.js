@@ -117,9 +117,9 @@ async function renderPage(pageNum) {
   
   const textMetadataArray = [];
   const getSafeArgs = (args) => {
-    const arr = (args && args[0] !== undefined && args[0].length !== undefined && typeof args[0] !== 'string') ? args[0] : args;
-    const res = Array.from(arr || []);
-    return res.map(v => (isNaN(Number(v)) ? 0 : Number(v)));
+    if (!args) return [];
+    const arr = (args[0] !== undefined && args[0].length !== undefined && typeof args[0] !== 'string') ? args[0] : args;
+    return Array.from(arr).map(v => (isNaN(Number(v)) ? 0 : Number(v)));
   };
 
   for (let i = 0; i < opList.fnArray.length; i++) {
@@ -218,66 +218,105 @@ function highlight(content, viewport, page, pageNum) {
     const matchStart = item.str.toLowerCase().indexOf(query);
     if (matchStart !== -1) {
       const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-      const fontSize = item.transform[0];
+      const fontSize = Math.abs(item.transform[0]) || Math.abs(item.transform[3]) || 1;
       const meta = item.metadata || {};
       const isInvisible = meta.renderingMode === 3;
       
       const cacheKey = `${pageNum}_${item.fontName}`;
+      const fontObj = findFontObj(item.fontName);
       let font = fontCache[cacheKey];
-      if (!font) {
-        const fontObj = findFontObj(item.fontName);
-        if (fontObj && fontObj.data) {
-          try {
-            const createFont = fontkit.create || (fontkit.default && fontkit.default.create);
-            if (createFont) {
-              font = createFont(new Uint8Array(fontObj.data));
-              fontCache[cacheKey] = font;
-            }
-          } catch (e) {
-            console.warn(`On-the-fly font parse failed for ${item.fontName}:`, e);
+      if (!font && fontObj && fontObj.data) {
+        try {
+          const createFont = fontkit.create || (fontkit.default && fontkit.default.create);
+          if (createFont) {
+            font = createFont(new Uint8Array(fontObj.data));
+            fontCache[cacheKey] = font;
           }
+        } catch (e) {
+          console.warn(`On-the-fly font parse failed for ${item.fontName}:`, e);
         }
       }
 
       let highlightLeft = tx[4];
+      let highlightTop = tx[5] - item.height * viewport.scale;
       let highlightWidth = item.width * viewport.scale;
+      let highlightHeight = item.height * viewport.scale;
       
       const characters = [];
       let fontStatus = font ? "loaded" : "not_found";
       let layoutSuccess = false;
-      let currentX = tx[4];
+      const avgWidth = item.str.length > 0 ? (item.width / item.str.length) : 0;
       
       if (font && !isInvisible) {
         try {
           const run = font.layout(item.str);
-          if (!font.unitsPerEm) throw new Error("Missing unitsPerEm");
+          const unitsPerEm = font.unitsPerEm || 1000;
           const chars = Array.from(item.str);
+          let currentTextSpaceX = 0;
 
           for (let i = 0; i < run.glyphs.length; i++) {
             const glyph = run.glyphs[i];
             const pos = run.positions[i];
             const char = chars[i] || "";
             
-            const scale = fontSize / font.unitsPerEm;
-            const advance = pos.xAdvance !== undefined ? pos.xAdvance : (pos.advanceWidth !== undefined ? pos.advanceWidth : 0);
-            const adv = advance * scale * viewport.scale;
-            const bbox = glyph.bbox;
+            const scale = fontSize / unitsPerEm;
+            let gId = glyph.id;
+            let gName = glyph.name;
             
+            let fontUnitsAdv = pos.xAdvance !== undefined ? pos.xAdvance : (pos.advanceWidth !== undefined ? pos.advanceWidth : 0);
+            let textSpaceAdv = fontUnitsAdv / unitsPerEm;
+
+            if (gId === 0 && fontObj && fontObj.widths) {
+              let code = char.charCodeAt(0);
+              if (fontObj.unicodeToCode && fontObj.unicodeToCode[code] !== undefined) {
+                code = fontObj.unicodeToCode[code];
+              }
+              const w = fontObj.widths[code];
+              if (w !== undefined) {
+                textSpaceAdv = w / 1000;
+                fontStatus = "Encoded (No Glyph Data)";
+              }
+            }
+            
+            let adv = textSpaceAdv * fontSize * viewport.scale;
+
+            const charMatrix = [1, 0, 0, 1, currentTextSpaceX, 0];
+            const charItemTransform = pdfjsLib.Util.transform(item.transform, charMatrix);
+            const charTx = pdfjsLib.Util.transform(viewport.transform, charItemTransform);
+            
+            let ascentTextSpace = (font.ascent || 0) / unitsPerEm;
+            let descentTextSpace = (font.descent || 0) / unitsPerEm; // descent is usually negative
+            
+            let yOffset = charTx[5] - (ascentTextSpace * fontSize * viewport.scale);
+            let itemLineHeight = (ascentTextSpace - descentTextSpace) * fontSize * viewport.scale;
+            if (isInvisible) {
+               itemLineHeight = fontSize * 0.8 * viewport.scale;
+               yOffset = charTx[5] - itemLineHeight;
+            }
+            
+            const bbox = glyph.bbox;
+            let xMin = (bbox.minX || 0) * scale * viewport.scale;
+            let yMin = (bbox.minY || 0) * scale * viewport.scale;
+            let xMax = (bbox.maxX || 0) * scale * viewport.scale;
+            let yMax = (bbox.maxY || 0) * scale * viewport.scale;
+
+            if (xMin === 0 && xMax === 0 && yMin === 0 && yMax === 0) {
+              xMin = 0; yMin = 0;
+              xMax = adv; yMax = itemLineHeight;
+            }
+
             characters.push({
               char,
-              glyphId: glyph.id,
-              name: glyph.name,
+              glyphId: gId,
+              name: gName,
               advanceWidth: adv,
-              xOffset: currentX + ((pos.xOffset || 0) * scale * viewport.scale),
-              yOffset: tx[5] + ((pos.yOffset || 0) * scale * viewport.scale),
-              bbox: {
-                xMin: bbox.minX * scale * viewport.scale,
-                yMin: bbox.minY * scale * viewport.scale,
-                xMax: bbox.maxX * scale * viewport.scale,
-                yMax: bbox.maxY * scale * viewport.scale
-              }
+              xOffset: charTx[4],
+              yOffset: yOffset,
+              lineHeight: itemLineHeight,
+              bbox: { xMin, yMin, xMax, yMax }
             });
-            currentX += adv;
+            
+            currentTextSpaceX += textSpaceAdv;
           }
           layoutSuccess = characters.length > 0;
           if (!layoutSuccess && item.str.length > 0) fontStatus = "parse_error";
@@ -290,33 +329,50 @@ function highlight(content, viewport, page, pageNum) {
       if (!layoutSuccess && item.str.length > 0) {
         const fallbackAdv = (item.width * viewport.scale) / item.str.length;
         for (let i = 0; i < item.str.length; i++) {
+          const charMatrix = [1, 0, 0, 1, i * avgWidth / fontSize, 0];
+          const charItemTransform = pdfjsLib.Util.transform(item.transform, charMatrix);
+          const charTx = pdfjsLib.Util.transform(viewport.transform, charItemTransform);
+          let charHeight = item.height * viewport.scale;
+          let yOffset = charTx[5] - charHeight * 0.8;
+          if (isInvisible) {
+             charHeight = fontSize * 0.8 * viewport.scale;
+             yOffset = charTx[5] - charHeight;
+          }
+          
           characters.push({
              char: item.str[i],
              glyphId: 0,
              name: 'fallback',
              advanceWidth: fallbackAdv,
-             xOffset: tx[4] + (i * fallbackAdv),
-             yOffset: tx[5],
-             bbox: { xMin: 0, yMin: 0, xMax: fallbackAdv, yMax: item.height * viewport.scale }
+             xOffset: charTx[4],
+             yOffset: yOffset,
+             lineHeight: charHeight,
+             bbox: { xMin: 0, yMin: 0, xMax: fallbackAdv, yMax: charHeight }
           });
         }
         fontStatus = isInvisible ? "invisible_fallback" : "fallback";
       }
 
+      if (characters.length > 0) {
+          highlightTop = characters[0].yOffset;
+          highlightHeight = characters[0].lineHeight;
+      }
+
       if (isPrecise && characters.length > 0) {
-         const startOffset = characters.slice(0, matchStart).reduce((sum, c) => sum + c.advanceWidth, 0);
          const matchChars = characters.slice(matchStart, matchStart + query.length);
          const matchWidth = matchChars.reduce((sum, c) => sum + c.advanceWidth, 0);
-         highlightLeft = tx[4] + startOffset;
+         highlightLeft = characters[matchStart].xOffset;
          highlightWidth = matchWidth;
+         highlightTop = characters[matchStart].yOffset;
+         highlightHeight = characters[matchStart].lineHeight;
       }
 
       const div = document.createElement('div');
       div.className = 'highlight';
       div.style.left = `${highlightLeft}px`;
-      div.style.top = `${tx[5] - item.height * viewport.scale}px`;
+      div.style.top = `${highlightTop}px`;
       div.style.width = `${highlightWidth}px`;
-      div.style.height = `${item.height * viewport.scale + 2}px`;
+      div.style.height = `${highlightHeight + 2}px`;
       div.style.backgroundColor = hlColor;
       div.style.opacity = hlOpacity;
       
@@ -331,9 +387,9 @@ function highlight(content, viewport, page, pageNum) {
       if (itemMeta.renderingMode === 3 || (fr === 0 && fg === 0 && fb === 0)) {
         try {
           const sX = Math.floor(highlightLeft);
-          const sY = Math.floor(tx[5] - (item.height * viewport.scale));
+          const sY = Math.floor(highlightTop);
           const sW = Math.max(1, Math.ceil(highlightWidth));
-          const sH = Math.max(1, Math.ceil(item.height * viewport.scale));
+          const sH = Math.max(1, Math.ceil(highlightHeight));
           
           if (sX >= 0 && sY >= 0 && sX + sW <= canvas.width && sY + sH <= canvas.height) {
             const imageData = ctx.getImageData(sX, sY, sW, sH);
