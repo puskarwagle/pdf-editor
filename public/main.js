@@ -18,7 +18,6 @@ const resultsList = document.getElementById('search-results-list');
 const sidebar = document.getElementById('metadata-sidebar');
 const metadataContent = document.getElementById('metadata-content');
 
-const hlColorInput = document.getElementById('hl-color');
 const hlOpacityInput = document.getElementById('hl-opacity');
 const hlModeInput = document.getElementById('hl-mode');
 
@@ -126,7 +125,7 @@ const performSearch = async () => {
   highlights = [];
   resultsList.innerHTML = '';
   const query = currentQuery.toLowerCase();
-  const hlColor = hlColorInput.value;
+  const hlColor = '#ff0000'; // Default to Red
   const hlOpacity = hlOpacityInput.value / 100;
   const isPrecise = hlModeInput.checked;
 
@@ -339,6 +338,12 @@ function updateActiveUI(scrollToHighlight = false) {
   const listItems = resultsList.querySelectorAll('li');
   listItems.forEach(li => li.classList.remove('active'));
 
+  // Reset all highlights to red and set the active one to green
+  highlights.forEach((h, idx) => {
+    const color = (idx === currentMatchIndex) ? '#00ff00' : '#ff0000';
+    viewer.updateHighlightStyle(h.id, { backgroundColor: color });
+  });
+
   if (currentMatchIndex >= 0 && currentMatchIndex < highlights.length) {
     const activeHl = highlights[currentMatchIndex];
     if (listItems[currentMatchIndex]) {
@@ -415,7 +420,7 @@ document.getElementById('search-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') performSearch();
 });
 
-[hlColorInput, hlOpacityInput, hlModeInput].forEach(input => {
+[hlOpacityInput, hlModeInput].forEach(input => {
   input.addEventListener('change', performSearch);
 });
 
