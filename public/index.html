@@ -28,13 +28,8 @@
     #search-results-list li:hover { background: #2a2a2a; color: #fff; }
     #search-results-list li.active { background: #33334d; color: #fff; border-left: 3px solid #6666ff; }
 
-    #pdf-container { position: relative; margin: 20px 0; box-shadow: 0 0 20px rgba(0,0,0,0.5); background: white; }
-    canvas { display: block; }
-    #text-layer { position: absolute; top: 0; left: 0; pointer-events: none; }
+    #pdf-container { width: 100%; height: calc(100vh - 120px); overflow: auto; background: #444; position: relative; }
     
-    .highlight { background: yellow; opacity: 0.5; position: absolute; pointer-events: auto; cursor: pointer; border-radius: 2px; }
-    .active-highlight { background: green !important; opacity: 0.7 !important; z-index: 10; box-shadow: 0 0 0 2px rgba(255,255,255,0.5); }
-
     .side-nav {
       position: absolute;
       top: 50%;
@@ -116,10 +111,7 @@
     <button id="page-prev-btn" class="side-nav left">◀</button>
     <button id="page-next-btn" class="side-nav right">▶</button>
 
-    <div id="pdf-container">
-      <canvas id="pdf-canvas"></canvas>
-      <div id="text-layer"></div>
-    </div>
+    <div id="pdf-container"></div>
   </div>
 
   <div id="metadata-sidebar">

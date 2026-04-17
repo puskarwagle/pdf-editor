@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "vite public",
+    "dev": "vite",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
@@ -15,6 +15,7 @@
     "vite": "^8.0.8"
   },
   "dependencies": {
+    "@epam/pdf-highlighter-kit": "^0.0.13",
     "fontkit": "^2.0.4"
   }
 }
