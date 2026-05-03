@@ -64,9 +64,9 @@ async function initViewer() {
   const container = document.getElementById('pdf-container');
   viewer = new PDFHighlightViewer();
   await viewer.init(container, {
-    enableTextSelection: false,
+    enableTextSelection: true,
     enableVirtualScrolling: true,
-    interactionMode: 'highlight',
+    interactionMode: 'hybrid',
     bboxOrigin: 'bottom-left'
   });
 
@@ -78,10 +78,16 @@ async function initViewer() {
     currentMatchIndex = highlights.findIndex(h => h.id === e.termId);
     updateActiveUI();
   });
+
+  viewer.addEventListener('zoomChanged', (e) => {
+    currentScale = e.scale || 1.0;
+    updateTextOverlays();
+  });
 }
 
 async function loadPDF(arrayBuffer) {
   if (!viewer) await initViewer();
+  currentScale = 1.0; // Reset scale on load
   const bufferForViewer = arrayBuffer.slice(0);
   const bufferForPdfJs = arrayBuffer.slice(0);
   
@@ -110,11 +116,18 @@ async function onBoot() {
   }
 }
 
+let currentScale = 1.0;
+let replacementText = '';
+let replacementOverlays = [];
+
 const performSearch = async () => {
   currentQuery = document.getElementById('search-input').value.trim();
+  replacementText = document.getElementById('replace-input').value.trim();
+
   if (!currentQuery || !pdfDoc) {
     viewer.loadHighlights([]);
     highlights = [];
+    clearOverlays();
     resultsList.innerHTML = '';
     resultsList.style.display = 'none';
     searchDisplay.textContent = 'No word selected';
@@ -125,8 +138,10 @@ const performSearch = async () => {
   highlights = [];
   resultsList.innerHTML = '';
   const query = currentQuery.toLowerCase();
-  const hlColor = '#ff0000'; // Default to Red
-  const hlOpacity = hlOpacityInput.value / 100;
+  
+  // Use White for "Clean Slate" patching if replacement is active
+  const hlColor = replacementText ? '#ffffff' : '#ff0000';
+  const hlOpacity = replacementText ? 1.0 : hlOpacityInput.value / 100;
   const isPrecise = hlModeInput.checked;
 
   for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
@@ -219,6 +234,9 @@ const performSearch = async () => {
         };
 
         const fontSize = Math.abs(item.transform[0]) || Math.abs(item.transform[3]) || 1;
+        // OCR Skew & Rotation Tracking
+        const rotationAngle = Math.atan2(item.transform[1], item.transform[0]);
+        
         const cacheKey = `${pageNum}_${item.fontName}`;
         const fontObj = findFontObj(item.fontName);
         let font = fontCache[cacheKey];
@@ -294,10 +312,26 @@ const performSearch = async () => {
           x2 = lastChar.xOffset + lastChar.advanceWidth;
         }
 
+        // BBox Padding (1.1x)
+        const width = x2 - x1;
+        const height = y2 - y1;
+        const cx = (x1 + x2) / 2;
+        const cy = (y1 + y2) / 2;
+        const paddedWidth = width * 1.1;
+        const paddedHeight = height * 1.1;
+        const px1 = cx - paddedWidth / 2;
+        const py1 = cy - paddedHeight / 2;
+        const px2 = cx + paddedWidth / 2;
+        const py2 = cy + paddedHeight / 2;
+
+        const fillLuminance = (0.2126 * meta.fillColor[0] + 0.7152 * meta.fillColor[1] + 0.0722 * meta.fillColor[2]);
+        // Font Weight Estimation
+        const fontWeight = fillLuminance < 0.3 ? 'bold' : 'normal';
+
         const id = `match-${pageNum}-${itemIdx}-${matchIdx}`;
         const hl = {
           id,
-          bboxes: [{ page: pageNum, x1, y1, x2, y2 }],
+          bboxes: [{ page: pageNum, x1: px1, y1: py1, x2: px2, y2: py2 }],
           style: {
             backgroundColor: hlColor,
             opacity: hlOpacity,
@@ -308,7 +342,9 @@ const performSearch = async () => {
             pageNum,
             fontStatus,
             fontSize,
-            fillLuminance: (0.2126 * meta.fillColor[0] + 0.7152 * meta.fillColor[1] + 0.0722 * meta.fillColor[2]).toFixed(4),
+            rotationAngle,
+            fontWeight,
+            fillLuminance: fillLuminance.toFixed(4),
             strokeLuminance: (0.2126 * meta.strokeColor[0] + 0.7152 * meta.strokeColor[1] + 0.0722 * meta.strokeColor[2]).toFixed(4),
             characters: characters.length > 0 ? characters : undefined
           }
@@ -329,18 +365,79 @@ const performSearch = async () => {
   }
 
   viewer.loadHighlights(highlights);
+  updateTextOverlays();
   resultsList.style.display = highlights.length > 0 ? 'block' : 'none';
   currentMatchIndex = highlights.length > 0 ? 0 : -1;
   updateActiveUI();
 };
 
+function clearOverlays() {
+  replacementOverlays.forEach(el => el.remove());
+  replacementOverlays = [];
+}
+
+function updateTextOverlays() {
+  clearOverlays();
+  if (!replacementText || !viewer || !highlights.length) return;
+
+  const mainContainer = document.getElementById('pdf-container');
+  const scale = currentScale;
+
+  highlights.forEach(hl => {
+    const pageNum = hl.bboxes[0].page;
+    const pageContainer = mainContainer.querySelector(`[data-page-number="${pageNum}"]`);
+    if (!pageContainer) return;
+
+    const bbox = hl.bboxes[0];
+    const meta = hl.metadata;
+    const pageHeight = pageContainer.clientHeight / scale;
+    
+    const el = document.createElement('div');
+    el.className = 'replacement-text-overlay';
+    el.textContent = replacementText;
+    
+    const x = bbox.x1 * scale;
+    const y = (pageHeight - bbox.y2) * scale;
+    const w = (bbox.x2 - bbox.x1) * scale;
+    const h = (bbox.y2 - bbox.y1) * scale;
+
+    Object.assign(el.style, {
+      position: 'absolute',
+      left: `${x}px`,
+      top: `${y}px`,
+      width: `${w}px`,
+      height: `${h}px`,
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      pointerEvents: 'none',
+      zIndex: 10,
+      color: `rgb(${Math.round(meta.fillColor[0]*255)}, ${Math.round(meta.fillColor[1]*255)}, ${Math.round(meta.fillColor[2]*255)})`,
+      fontSize: `${meta.fontSize * scale}px`,
+      fontWeight: meta.fontWeight,
+      fontFamily: 'Arial, sans-serif',
+      transform: `rotate(${meta.rotationAngle}rad)`,
+      whiteSpace: 'nowrap',
+      overflow: 'hidden'
+    });
+
+    pageContainer.appendChild(el);
+    replacementOverlays.push(el);
+  });
+}
+
 function updateActiveUI(scrollToHighlight = false) {
   const listItems = resultsList.querySelectorAll('li');
   listItems.forEach(li => li.classList.remove('active'));
 
-  // Reset all highlights to red and set the active one to green
+  // Reset all highlights to red/white and set the active one to green/blue
   highlights.forEach((h, idx) => {
-    const color = (idx === currentMatchIndex) ? '#00ff00' : '#ff0000';
+    let color;
+    if (replacementText) {
+      color = (idx === currentMatchIndex) ? '#e6f3ff' : '#ffffff';
+    } else {
+      color = (idx === currentMatchIndex) ? '#00ff00' : '#ff0000';
+    }
     viewer.updateHighlightStyle(h.id, { backgroundColor: color });
   });
 
@@ -387,6 +484,8 @@ function updateActiveUI(scrollToHighlight = false) {
         <div class="meta-section-title">Geometry</div>
         <div class="meta-row"><span class="meta-key">Dimensions</span><span class="meta-val">${meta.width.toFixed(2)} x ${meta.height.toFixed(2)}</span></div>
         <div class="meta-row"><span class="meta-key">Transform</span><span class="meta-val" style="font-size: 10px;">[${meta.transform.map(n => n.toFixed(1)).join(', ')}]</span></div>
+        <div class="meta-row"><span class="meta-key">Rotation</span><span class="meta-val">${(meta.rotationAngle * 180 / Math.PI).toFixed(1)}°</span></div>
+        <div class="meta-row"><span class="meta-key">Font Weight</span><span class="meta-val">${meta.fontWeight}</span></div>
       </div>
       <div class="meta-section">
         <div class="meta-section-title">Colors & Rendering</div>
@@ -416,7 +515,11 @@ function updateActiveUI(scrollToHighlight = false) {
 }
 
 document.getElementById('search-btn').addEventListener('click', performSearch);
+document.getElementById('replace-btn').addEventListener('click', performSearch);
 document.getElementById('search-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') performSearch();
+});
+document.getElementById('replace-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') performSearch();
 });
 
